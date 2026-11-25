@@ -1,0 +1,297 @@
+import AppKit
+import Foundation
+import QuartzCore
+
+/// Ultra-minimal native macOS menu bar controller.
+/// Uses right-anchored labels styled with `NSFont.menuBarFont(ofSize: 0)` (regular for song,
+/// bold for artist) so text blends seamlessly with macOS menu bar text and transitions with
+/// zero horizontal jitter or clipping.
+@MainActor
+public final class MenuBarController: NSObject {
+    private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+
+    private let titleItem = NSMenuItem(title: "Nothing Playing", action: nil, keyEquivalent: "")
+    private let artistItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let albumItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let sourceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let browserToggleItem: NSMenuItem
+
+    private let onToggleBrowserDetection: (Bool) -> Void
+    private let onQuit: () -> Void
+
+    private var label: NSTextField!
+    private var labelCenterYConstraint: NSLayoutConstraint!
+
+    private var hasRenderedInitialState = false
+    private var lastDisplayedKey: String = ""
+    private var currentWidth: CGFloat = 0
+    private var transitionToken: UInt64 = 0
+    private var pendingAttributedTitle: NSAttributedString?
+
+    private static let idleSymbol = "♪"
+    private static let maxMenuBarLength = 60
+    private static let horizontalPadding: CGFloat = 8
+    private static let glideOffset: CGFloat = 4.0
+
+    private let regularMenuFont: NSFont
+    private let boldMenuFont: NSFont
+
+    public init(
+        browserDetectionEnabled: Bool,
+        onToggleBrowserDetection: @escaping (Bool) -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem.autosaveName = "MediaBarStatusItem"
+        self.onToggleBrowserDetection = onToggleBrowserDetection
+        self.onQuit = onQuit
+
+        let baseFont = NSFont.menuBarFont(ofSize: 0)
+        self.regularMenuFont = baseFont
+        self.boldMenuFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+
+        self.browserToggleItem = NSMenuItem(
+            title: "Browser Detection",
+            action: nil,
+            keyEquivalent: ""
+        )
+
+        super.init()
+
+        configureStatusButton()
+        configureMenu(browserDetectionEnabled: browserDetectionEnabled)
+        update(track: nil)
+    }
+
+    public func update(track: TrackInfo?) {
+        guard let button = statusItem.button else { return }
+
+        let nextAttributedTitle: NSAttributedString
+        let nextKey: String
+        let nextToolTip: String
+
+        if let track, track.isPlaying, !track.title.isEmpty {
+            let components = track.menuBarComponents(maxLength: Self.maxMenuBarLength)
+            if components.title.isEmpty {
+                nextAttributedTitle = makeIdleAttributedTitle()
+                nextKey = Self.idleSymbol
+            } else {
+                nextAttributedTitle = makeTrackAttributedTitle(
+                    title: components.title,
+                    artist: components.artist
+                )
+                nextKey = "\(components.title)|\(components.artist)"
+            }
+            nextToolTip = track.fullText
+
+            titleItem.title = track.title
+            titleItem.isHidden = false
+
+            if !track.artist.isEmpty {
+                artistItem.title = "Artist: \(track.artist)"
+                artistItem.isHidden = false
+            } else {
+                artistItem.isHidden = true
+            }
+
+            if !track.album.isEmpty {
+                albumItem.title = "Album: \(track.album)"
+                albumItem.isHidden = false
+            } else {
+                albumItem.isHidden = true
+            }
+
+            sourceItem.title = "Source: \(track.source.displayName)"
+            sourceItem.isHidden = false
+        } else {
+            nextAttributedTitle = makeIdleAttributedTitle()
+            nextKey = Self.idleSymbol
+            nextToolTip = "MediaBar — Nothing Playing"
+
+            titleItem.title = "Nothing Playing"
+            titleItem.isHidden = false
+            artistItem.isHidden = true
+            albumItem.isHidden = true
+            sourceItem.isHidden = true
+        }
+
+        button.toolTip = nextToolTip
+        transitionStatusTitle(to: nextAttributedTitle, key: nextKey)
+    }
+
+    public func setBrowserDetectionState(_ enabled: Bool) {
+        browserToggleItem.state = enabled ? .on : .off
+    }
+
+    // MARK: - Attributed Title Builders
+
+    private func makeIdleAttributedTitle() -> NSAttributedString {
+        NSAttributedString(
+            string: Self.idleSymbol,
+            attributes: [.font: regularMenuFont]
+        )
+    }
+
+    private func makeTrackAttributedTitle(title: String, artist: String) -> NSAttributedString {
+        let result = NSMutableAttributedString(
+            string: title,
+            attributes: [.font: regularMenuFont]
+        )
+        if !artist.isEmpty {
+            result.append(NSAttributedString(
+                string: " — ",
+                attributes: [.font: regularMenuFont]
+            ))
+            result.append(NSAttributedString(
+                string: artist,
+                attributes: [.font: boldMenuFont]
+            ))
+        }
+        return result
+    }
+
+    // MARK: - Zero-Jitter Right-Anchored Transition
+
+    private func measureWidth(for attributedTitle: NSAttributedString) -> CGFloat {
+        let textWidth = ceil(attributedTitle.size().width)
+        return max(22, textWidth + Self.horizontalPadding * 2)
+    }
+
+    private func transitionStatusTitle(to nextTitle: NSAttributedString, key: String) {
+        let newWidth = measureWidth(for: nextTitle)
+
+        if !hasRenderedInitialState {
+            hasRenderedInitialState = true
+            lastDisplayedKey = key
+            currentWidth = newWidth
+            statusItem.length = newWidth
+            label.attributedStringValue = nextTitle
+            label.alphaValue = 1.0
+            labelCenterYConstraint.constant = 0
+            return
+        }
+
+        guard lastDisplayedKey != key else { return }
+        lastDisplayedKey = key
+
+        // Respect macOS Reduce Motion accessibility preference
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            transitionToken &+= 1
+            currentWidth = newWidth
+            statusItem.length = newWidth
+            label.attributedStringValue = nextTitle
+            label.alphaValue = 1.0
+            labelCenterYConstraint.constant = 0
+            return
+        }
+
+        transitionToken &+= 1
+        let token = transitionToken
+        pendingAttributedTitle = nextTitle
+
+        // Phase 1 (Exit): Glide current text upward and fade out while keeping width fixed
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.allowsImplicitAnimation = true
+
+            label.animator().alphaValue = 0.0
+            labelCenterYConstraint.animator().constant = -Self.glideOffset
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.transitionToken == token, let next = self.pendingAttributedTitle else { return }
+                self.pendingAttributedTitle = nil
+
+                // Swap text & resize status item while completely transparent (zero horizontal jump)
+                self.currentWidth = newWidth
+                self.statusItem.length = newWidth
+                self.label.attributedStringValue = next
+                self.labelCenterYConstraint.constant = Self.glideOffset
+                self.statusItem.button?.layoutSubtreeIfNeeded()
+
+                // Phase 2 (Entry): Glide new text up from below into place and fade in
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.24
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    context.allowsImplicitAnimation = true
+
+                    self.label.animator().alphaValue = 1.0
+                    self.labelCenterYConstraint.animator().constant = 0
+                }
+            }
+        })
+    }
+
+    // MARK: - Setup
+
+    private func makeLabel() -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .right
+        label.lineBreakMode = .byClipping
+        label.maximumNumberOfLines = 1
+        label.isBezeled = false
+        label.isBordered = false
+        label.drawsBackground = false
+        label.isEditable = false
+        label.isSelectable = false
+        label.textColor = .labelColor
+        label.font = regularMenuFont
+        label.wantsLayer = true
+        return label
+    }
+
+    private func configureStatusButton() {
+        guard let button = statusItem.button else { return }
+        button.title = ""
+        button.image = nil
+        button.wantsLayer = true
+
+        let textLabel = makeLabel()
+        button.addSubview(textLabel)
+
+        let centerY = textLabel.centerYAnchor.constraint(equalTo: button.centerYAnchor, constant: 0)
+        NSLayoutConstraint.activate([
+            textLabel.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -Self.horizontalPadding),
+            centerY
+        ])
+
+        self.label = textLabel
+        self.labelCenterYConstraint = centerY
+    }
+
+    private func configureMenu(browserDetectionEnabled: Bool) {
+        for item in [titleItem, artistItem, albumItem, sourceItem] {
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        browserToggleItem.target = self
+        browserToggleItem.action = #selector(toggleBrowserDetection)
+        browserToggleItem.state = browserDetectionEnabled ? .on : .off
+        menu.addItem(browserToggleItem)
+
+        let quitItem = NSMenuItem(
+            title: "Quit MediaBar",
+            action: #selector(quitApp),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    @objc private func toggleBrowserDetection() {
+        let nextState = (browserToggleItem.state != .on)
+        browserToggleItem.state = nextState ? .on : .off
+        onToggleBrowserDetection(nextState)
+    }
+
+    @objc private func quitApp() {
+        onQuit()
+    }
+}
