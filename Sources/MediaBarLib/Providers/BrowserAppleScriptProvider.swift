@@ -33,20 +33,22 @@ public final class BrowserAppleScriptProvider: @unchecked Sendable {
     ]
 
     /// Tiny inline JS snippet that reads navigator.mediaSession.metadata (exact title, artist, album)
-    /// when a media element is actively playing (or buffering a newly skipped track) on the page.
+    /// plus currentTime & duration when a media element is actively playing on the page.
     private static let mediaSessionJS = #"""
     (function(){
       var els = document.querySelectorAll('audio,video');
-      var playing = false;
+      var activeEl = null;
       for (var i = 0; i < els.length; i++) {
-        if (!els[i].paused && !els[i].ended) { playing = true; break; }
+        if (!els[i].paused && !els[i].ended) { activeEl = els[i]; break; }
       }
       var ms = navigator.mediaSession;
-      if (ms && ms.playbackState === 'playing') playing = true;
+      var playing = !!activeEl || (ms && ms.playbackState === 'playing');
       if (!playing) return '';
       var m = ms && ms.metadata;
       if (m && m.title) {
-        return [m.title || '', m.artist || '', m.album || ''].join('|||');
+        var pos = activeEl && isFinite(activeEl.currentTime) ? activeEl.currentTime.toFixed(3) : '';
+        var dur = activeEl && isFinite(activeEl.duration) ? activeEl.duration.toFixed(3) : '';
+        return [m.title || '', m.artist || '', m.album || '', pos, dur].join('|||');
       }
       return '__PLAYING_NO_META__';
     })()
@@ -251,13 +253,18 @@ public final class BrowserAppleScriptProvider: @unchecked Sendable {
             return .playingWithoutMetadata
         }
 
+        let pos = parts.count > 3 ? Double(parts[3]) : nil
+        let dur = parts.count > 4 ? Double(parts[4]) : nil
+
         return .track(
             TrackInfo(
                 title: parts[0],
                 artist: parts.count > 1 ? parts[1] : "",
                 album: parts.count > 2 ? parts[2] : "",
                 source: .browser(browser.displayName),
-                isPlaying: true
+                isPlaying: true,
+                playbackPosition: pos,
+                duration: dur
             )
         )
     }

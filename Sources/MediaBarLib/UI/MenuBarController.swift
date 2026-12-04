@@ -15,9 +15,8 @@ public final class MenuBarController: NSObject {
     private let artistItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let albumItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let sourceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let browserToggleItem: NSMenuItem
 
-    private let onToggleBrowserDetection: (Bool) -> Void
+    private let onOpenSettings: () -> Void
     private let onQuit: () -> Void
 
     private var label: NSTextField!
@@ -29,6 +28,17 @@ public final class MenuBarController: NSObject {
     private var transitionToken: UInt64 = 0
     private var pendingAttributedTitle: NSAttributedString?
 
+    private var lastTrack: TrackInfo?
+    private var lastLyricLine: String?
+    private var lastPreferJapanese = false
+
+    public var isRomanizeEnabled: Bool {
+        didSet {
+            guard isRomanizeEnabled != oldValue else { return }
+            update(track: lastTrack, lyricLine: lastLyricLine, preferJapanese: lastPreferJapanese)
+        }
+    }
+
     private static let idleSymbol = "♪"
     private static let maxMenuBarLength = 60
     private static let horizontalPadding: CGFloat = 8
@@ -38,33 +48,32 @@ public final class MenuBarController: NSObject {
     private let boldMenuFont: NSFont
 
     public init(
-        browserDetectionEnabled: Bool,
-        onToggleBrowserDetection: @escaping (Bool) -> Void,
+        romanizeEnabled: Bool,
+        onOpenSettings: @escaping () -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem.autosaveName = "MediaBarStatusItem"
-        self.onToggleBrowserDetection = onToggleBrowserDetection
+        self.isRomanizeEnabled = romanizeEnabled
+        self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
 
         let baseFont = NSFont.menuBarFont(ofSize: 0)
         self.regularMenuFont = baseFont
         self.boldMenuFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
 
-        self.browserToggleItem = NSMenuItem(
-            title: "Browser Detection",
-            action: nil,
-            keyEquivalent: ""
-        )
-
         super.init()
 
         configureStatusButton()
-        configureMenu(browserDetectionEnabled: browserDetectionEnabled)
-        update(track: nil)
+        configureMenu()
+        update(track: nil, lyricLine: nil, preferJapanese: false)
     }
 
-    public func update(track: TrackInfo?) {
+    public func update(track: TrackInfo?, lyricLine: String? = nil, preferJapanese: Bool = false) {
+        lastTrack = track
+        lastLyricLine = lyricLine
+        lastPreferJapanese = preferJapanese
+
         guard let button = statusItem.button else { return }
 
         let nextAttributedTitle: NSAttributedString
@@ -72,19 +81,42 @@ public final class MenuBarController: NSObject {
         let nextToolTip: String
 
         if let track, track.isPlaying, !track.title.isEmpty {
-            let components = track.menuBarComponents(maxLength: Self.maxMenuBarLength)
-            if components.title.isEmpty {
-                nextAttributedTitle = makeIdleAttributedTitle()
-                nextKey = Self.idleSymbol
+            if let lyricLine, !lyricLine.isEmpty {
+                let displayLyric = isRomanizeEnabled
+                    ? TextRomanizer.romanize(lyricLine, preferJapanese: preferJapanese)
+                    : lyricLine
+                let truncatedLyric = Self.truncate(displayLyric, to: Self.maxMenuBarLength)
+                nextAttributedTitle = makeLyricAttributedTitle(truncatedLyric)
+                nextKey = "lyric|\(truncatedLyric)"
             } else {
-                nextAttributedTitle = makeTrackAttributedTitle(
-                    title: components.title,
-                    artist: components.artist
-                )
-                nextKey = "\(components.title)|\(components.artist)"
+                let displayTrack: TrackInfo
+                if isRomanizeEnabled {
+                    displayTrack = TrackInfo(
+                        title: TextRomanizer.romanize(track.title, preferJapanese: preferJapanese),
+                        artist: TextRomanizer.romanize(track.artist, preferJapanese: preferJapanese),
+                        album: track.album,
+                        source: track.source,
+                        isPlaying: track.isPlaying
+                    )
+                } else {
+                    displayTrack = track
+                }
+
+                let components = displayTrack.menuBarComponents(maxLength: Self.maxMenuBarLength)
+                if components.title.isEmpty {
+                    nextAttributedTitle = makeIdleAttributedTitle()
+                    nextKey = Self.idleSymbol
+                } else {
+                    nextAttributedTitle = makeTrackAttributedTitle(
+                        title: components.title,
+                        artist: components.artist
+                    )
+                    nextKey = "track|\(components.title)|\(components.artist)"
+                }
             }
             nextToolTip = track.fullText
 
+            // Dropdown menu always preserves original script for reference
             titleItem.title = track.title
             titleItem.isHidden = false
 
@@ -120,10 +152,6 @@ public final class MenuBarController: NSObject {
         transitionStatusTitle(to: nextAttributedTitle, key: nextKey)
     }
 
-    public func setBrowserDetectionState(_ enabled: Bool) {
-        browserToggleItem.state = enabled ? .on : .off
-    }
-
     // MARK: - Attributed Title Builders
 
     private func makeIdleAttributedTitle() -> NSAttributedString {
@@ -131,6 +159,19 @@ public final class MenuBarController: NSObject {
             string: Self.idleSymbol,
             attributes: [.font: regularMenuFont]
         )
+    }
+
+    private func makeLyricAttributedTitle(_ line: String) -> NSAttributedString {
+        NSAttributedString(
+            string: line,
+            attributes: [.font: regularMenuFont]
+        )
+    }
+
+    private static func truncate(_ text: String, to limit: Int) -> String {
+        guard limit > 1, text.count > limit else { return text }
+        let endIndex = text.index(text.startIndex, offsetBy: limit - 1)
+        return String(text[..<endIndex]).trimmingCharacters(in: .whitespaces) + "…"
     }
 
     private func makeTrackAttributedTitle(title: String, artist: String) -> NSAttributedString {
@@ -261,7 +302,7 @@ public final class MenuBarController: NSObject {
         self.labelCenterYConstraint = centerY
     }
 
-    private func configureMenu(browserDetectionEnabled: Bool) {
+    private func configureMenu() {
         for item in [titleItem, artistItem, albumItem, sourceItem] {
             item.isEnabled = false
             menu.addItem(item)
@@ -269,10 +310,13 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
-        browserToggleItem.target = self
-        browserToggleItem.action = #selector(toggleBrowserDetection)
-        browserToggleItem.state = browserDetectionEnabled ? .on : .off
-        menu.addItem(browserToggleItem)
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
         let quitItem = NSMenuItem(
             title: "Quit MediaBar",
@@ -285,10 +329,8 @@ public final class MenuBarController: NSObject {
         statusItem.menu = menu
     }
 
-    @objc private func toggleBrowserDetection() {
-        let nextState = (browserToggleItem.state != .on)
-        browserToggleItem.state = nextState ? .on : .off
-        onToggleBrowserDetection(nextState)
+    @objc private func openSettings() {
+        onOpenSettings()
     }
 
     @objc private func quitApp() {

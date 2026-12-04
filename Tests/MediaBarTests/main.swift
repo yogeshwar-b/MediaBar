@@ -37,6 +37,8 @@ func runAllTests() {
     runTrackInfoTests(suite)
     runTitleParserTests(suite)
     runMediaStateResolverTests(suite)
+    runLyricsParserTests(suite)
+    runTextRomanizerTests(suite)
     suite.finish()
 }
 

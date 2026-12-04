@@ -25,7 +25,7 @@ public final class NativeMediaProvider {
         ) { [weak self] notification in
             let track = Self.parseNotification(notification, source: .appleMusic)
             MainActor.assumeIsolated {
-                self?.onUpdate?(track)
+                self?.emitAndEnrichPosition(track, appName: "Music")
             }
         }
 
@@ -36,7 +36,7 @@ public final class NativeMediaProvider {
         ) { [weak self] notification in
             let track = Self.parseNotification(notification, source: .spotify)
             MainActor.assumeIsolated {
-                self?.onUpdate?(track)
+                self?.emitAndEnrichPosition(track, appName: "Spotify")
             }
         }
 
@@ -86,6 +86,21 @@ public final class NativeMediaProvider {
         )
     }
 
+    // MARK: - Playback Position Enrichment (one-shot on track/state change)
+
+    private func emitAndEnrichPosition(_ track: TrackInfo?, appName: String) {
+        onUpdate?(track)
+        guard let track, track.isPlaying, !track.title.isEmpty else { return }
+
+        startupQueue.async { [weak self] in
+            if let enriched = Self.queryNativeApp(appName: appName, source: track.source) {
+                Task { @MainActor [weak self] in
+                    self?.onUpdate?(enriched)
+                }
+            }
+        }
+    }
+
     // MARK: - One-Shot Startup Check (never launches closed apps)
 
     private func checkAlreadyRunningAppsOnce() {
@@ -122,7 +137,9 @@ public final class NativeMediaProvider {
                 set tName to name of current track
                 set tArtist to artist of current track
                 set tAlbum to album of current track
-                return tName & "|||" & tArtist & "|||" & tAlbum
+                set tPos to player position
+                set tDur to duration of current track
+                return tName & "|||" & tArtist & "|||" & tAlbum & "|||" & (tPos as string) & "|||" & (tDur as string)
             end if
         end tell
         """
@@ -139,12 +156,21 @@ public final class NativeMediaProvider {
             return nil
         }
 
+        let pos = parts.count > 3 ? Double(parts[3]) : nil
+        var dur = parts.count > 4 ? Double(parts[4]) : nil
+        // Spotify reports duration in milliseconds, whereas Apple Music reports seconds.
+        if source == .spotify, let d = dur, d > 10000 {
+            dur = d / 1000.0
+        }
+
         return TrackInfo(
             title: parts[0],
             artist: parts.count > 1 ? parts[1] : "",
             album: parts.count > 2 ? parts[2] : "",
             source: source,
-            isPlaying: true
+            isPlaying: true,
+            playbackPosition: pos,
+            duration: dur
         )
     }
 }

@@ -32,6 +32,8 @@ public struct TrackInfo: Equatable, Sendable {
     public let album: String
     public let source: MediaSource
     public let isPlaying: Bool
+    public let playbackPosition: TimeInterval?
+    public let duration: TimeInterval?
     public let updatedAt: Date
 
     public init(
@@ -40,6 +42,8 @@ public struct TrackInfo: Equatable, Sendable {
         album: String = "",
         source: MediaSource,
         isPlaying: Bool,
+        playbackPosition: TimeInterval? = nil,
+        duration: TimeInterval? = nil,
         updatedAt: Date = Date()
     ) {
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,10 +51,17 @@ public struct TrackInfo: Equatable, Sendable {
         self.album = album.trimmingCharacters(in: .whitespacesAndNewlines)
         self.source = source
         self.isPlaying = isPlaying
+        self.playbackPosition = playbackPosition
+        self.duration = duration
         self.updatedAt = updatedAt
     }
 
-    /// True if visible content and playback state match, ignoring `updatedAt`.
+    /// Stable key identifying the song for lyrics lookup & caching.
+    public var trackKey: String {
+        "\(title.lowercased())|\(artist.lowercased())|\(album.lowercased())"
+    }
+
+    /// True if visible content and playback state match, ignoring `updatedAt` and `playbackPosition`.
     public func contentEqual(to other: TrackInfo?) -> Bool {
         guard let other else { return false }
         return title == other.title
